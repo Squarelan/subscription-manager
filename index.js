@@ -5013,6 +5013,7 @@ function dashboardPage() {
       <p class="text-sm text-gray-500 mt-1">订阅费用和活动概览（统计金额已折合为 CNY）</p>
     </div>
 
+    <p id="missingRates" role="status"></p>
     <div class="grid grid-cols-1 md:grid-cols-3 gap-6 mb-6" id="statsGrid">
       <div class="loading-skeleton"></div>
       <div class="loading-skeleton"></div>
@@ -5168,6 +5169,8 @@ function dashboardPage() {
         if(!d.success) throw new Error(d.message||'加载失败');
         
         const data=d.data;
+        document.getElementById('missingRates').textContent = data.missingRates?.length
+          ? '以下币种缺少有效汇率，已从人民币合计中排除：' + data.missingRates.join('、') : '';
         document.getElementById('statsGrid').innerHTML=\`
           <div class="stat-card">
             <div class="stat-card-header">月度支出 (CNY)</div>
@@ -5517,6 +5520,8 @@ const api = {
         const timezone = config?.TIMEZONE || 'UTC';
         
         const rates = await getDynamicRates(env); // 获取动态汇率
+        const missingRates = [...new Set(subscriptions.map(s =>
+          String(s.currency || 'CNY').trim().toUpperCase()).filter(code => !Number.isFinite(rates[code])))];
         const monthlyExpense = calculateMonthlyExpense(subscriptions, timezone, rates);
         const yearlyExpense = calculateYearlyExpense(subscriptions, timezone, rates);
         const recentPayments = getRecentPayments(subscriptions, timezone); // 不需要汇率
@@ -5536,6 +5541,7 @@ const api = {
           JSON.stringify({
             success: true,
             data: {
+              missingRates,
               monthlyExpense,
               yearlyExpense,
               activeSubscriptions: {
@@ -5669,7 +5675,7 @@ const api = {
 
       if (method === 'POST') {
         const subscription = await request.json();
-        const result = await createSubscription(subscription, env);
+        const result = await serializeWrite(() => createSubscription(subscription, env));
 
         return new Response(
           JSON.stringify(result),
@@ -5687,7 +5693,7 @@ const api = {
 
       if (parts[3] === 'toggle-status' && method === 'POST') {
         const body = await request.json();
-        const result = await toggleSubscriptionStatus(id, body.isActive, env);
+        const result = await serializeWrite(() => toggleSubscriptionStatus(id, body.isActive, env));
 
         return new Response(
           JSON.stringify(result),
@@ -5711,7 +5717,7 @@ const api = {
         } catch (e) {
           // 如果没有请求体，使用默认空对象
         }
-        const result = await manualRenewSubscription(id, env, options);
+        const result = await serializeWrite(() => manualRenewSubscription(id, env, options));
         return new Response(JSON.stringify(result), { status: result.success ? 200 : 400, headers: { 'Content-Type': 'application/json' } });
       }
 
@@ -5725,14 +5731,14 @@ const api = {
 
       if (parts[3] === 'payments' && parts[4] && method === 'DELETE') {
         const paymentId = parts[4];
-        const result = await deletePaymentRecord(id, paymentId, env);
+        const result = await serializeWrite(() => deletePaymentRecord(id, paymentId, env));
         return new Response(JSON.stringify(result), { status: result.success ? 200 : 400, headers: { 'Content-Type': 'application/json' } });
       }
 
       if (parts[3] === 'payments' && parts[4] && method === 'PUT') {
         const paymentId = parts[4];
         const paymentData = await request.json();
-        const result = await updatePaymentRecord(id, paymentId, paymentData, env);
+        const result = await serializeWrite(() => updatePaymentRecord(id, paymentId, paymentData, env));
         return new Response(JSON.stringify(result), { status: result.success ? 200 : 400, headers: { 'Content-Type': 'application/json' } });
       }
 
@@ -5747,7 +5753,7 @@ const api = {
 
       if (method === 'PUT') {
         const subscription = await request.json();
-        const result = await updateSubscription(id, subscription, env);
+        const result = await serializeWrite(() => updateSubscription(id, subscription, env));
 
         return new Response(
           JSON.stringify(result),
@@ -5759,7 +5765,7 @@ const api = {
       }
 
       if (method === 'DELETE') {
-        const result = await deleteSubscription(id, env);
+        const result = await serializeWrite(() => deleteSubscription(id, env));
 
         return new Response(
           JSON.stringify(result),
@@ -5997,13 +6003,28 @@ async function verifyJWT(token, secret) {
   }
 }
 
+// 同一实例中的编辑与定时续费排队执行。跨实例仍须依赖强一致存储。
+let pendingWrite = Promise.resolve();
+function serializeWrite(operation) {
+  const result = pendingWrite.then(operation);
+  pendingWrite = result.then(() => {}, () => {});
+  return result;
+}
+
 async function getAllSubscriptions(env) {
+  let subscriptions;
   try {
     const data = await env.SUBSCRIPTIONS_KV.get('subscriptions');
-    return data ? JSON.parse(data) : [];
-  } catch (error) {
-    return [];
+    if (data === null) return [];
+    subscriptions = JSON.parse(data);
+  } catch {
+    throw new Error('读取订阅失败，已停止操作，请稍后重试');
   }
+  if (!Array.isArray(subscriptions) || subscriptions.some(item =>
+    !item || typeof item !== 'object' || Array.isArray(item) || !item.id)) {
+    throw new Error('订阅数据格式异常，已停止操作，请检查备份');
+  }
+  return subscriptions;
 }
 
 async function getSubscription(id, env) {
@@ -6061,8 +6082,10 @@ async function createSubscription(subscription, env) {
     const reminderSetting = resolveReminderSetting(subscription);
 
     const initialPaymentDate = subscription.startDate || currentTime.toISOString();
+    let nextId = Date.now();
+    while (subscriptions.some(item => String(item.id) === String(nextId))) nextId++;
     const newSubscription = {
-      id: Date.now().toString(), // 前端使用本地时间戳
+      id: String(nextId),
       name: subscription.name,
       subscriptionMode: subscription.subscriptionMode || 'cycle', // 默认循环订阅
       customType: subscription.customType || '',
@@ -7420,65 +7443,60 @@ export default {
     const timezone = config?.TIMEZONE || 'UTC';
     const currentTime = getCurrentTimeInTimezone(timezone);
     console.log('[Workers] 定时任务触发 UTC:', new Date().toISOString(), timezone + ':', currentTime.toLocaleString('zh-CN', {timeZone: timezone}));
-    await checkExpiringSubscriptions(env);
+    await serializeWrite(() => checkExpiringSubscriptions(env));
   }
 };
 // ==================== 仪表盘统计函数 ====================
-// 汇率配置 (以 CNY 为基准，当 API 不可用或缺少特定币种如 TWD 时使用，属于兜底汇率)
-// 您可以根据需要修改此处的汇率
+// 与 base=CNY 的在线响应统一，所有值表示 1 CNY 可兑换的外币数量。
 const FALLBACK_RATES = {
-  'CNY': 1,
-  'USD': 6.98,
-  'HKD': 0.90,
-  'TWD': 0.22,
-  'JPY': 0.044,
-  'EUR': 8.16,
-  'GBP': 9.40,
-  'KRW': 0.0048,
-  'TRY': 0.16
+  CNY: 1, USD: 1 / 6.98, HKD: 1 / 0.90, TWD: 1 / 0.22,
+  JPY: 1 / 0.044, EUR: 1 / 8.16, GBP: 1 / 9.40, KRW: 1 / 0.0048, TRY: 1 / 0.16
 };
-// 获取动态汇率 (核心逻辑：KV缓存 -> API请求 -> 兜底合并)
-async function getDynamicRates(env) {
-  const CACHE_KEY = 'SYSTEM_EXCHANGE_RATES';
-  const CACHE_TTL = 86400000; // 24小时 (毫秒)
-  
-  try {  
-    const cached = await env.SUBSCRIPTIONS_KV.get(CACHE_KEY, { type: 'json' }); // A. 尝试从 KV 读取缓存
-    if (cached && cached.ts && (Date.now() - cached.ts < CACHE_TTL)) {
-      return cached.rates;  // console.log('[汇率] 使用 KV 缓存');
-    }
-    const response = await fetch('https://api.frankfurter.dev/v1/latest?base=CNY'); // B. 缓存失效或不存在，请求 Frankfurter API  
-    if (response.ok) {
-      const data = await response.json();
-      const newRates = {  // C. 合并逻辑：以 API 数据覆盖兜底数据 (保留 API 没有的币种，如 TWD)
-        ...FALLBACK_RATES, 
-        ...data.rates, 
-        'CNY': 1
-      };
 
-      await env.SUBSCRIPTIONS_KV.put(CACHE_KEY, JSON.stringify({  // D. 写入 KV 缓存
-        ts: Date.now(),
-        rates: newRates
-      }));
-      
-      return newRates;
-    } else {
-      console.warn('[汇率] API 请求失败，使用兜底汇率');
+function mergeRates(rates) {
+  const result = { ...FALLBACK_RATES };
+  for (const [code, value] of Object.entries(rates)) {
+    if (/^[A-Z]{3}$/.test(code) && code !== 'CNY' && Number.isFinite(value) && value > 0) {
+      result[code] = value;
     }
-  } catch (error) {
-    console.error('[汇率] 获取过程出错:', error);
   }
-  return FALLBACK_RATES; // E. 发生任何错误，返回兜底汇率
+  return result;
 }
-// 辅助函数：将金额转换为基准货币 (CNY)
+
+async function getDynamicRates(env) {
+  const key = 'SYSTEM_EXCHANGE_RATES_V2';
+  try {
+    const cached = await env.SUBSCRIPTIONS_KV.get(key, { type: 'json' });
+    const age = Date.now() - cached?.ts;
+    if (age >= 0 && age < 86400000 && cached.rates) return mergeRates(cached.rates);
+  } catch {
+    console.warn('汇率缓存读取失败，尝试在线查询');
+  }
+  try {
+    const response = await fetch('https://api.frankfurter.dev/v1/latest?base=CNY',
+      { signal: AbortSignal.timeout(5000) });
+    if (!response.ok) return FALLBACK_RATES;
+    const data = await response.json();
+    if (data.base !== 'CNY' || !data.rates || typeof data.rates !== 'object') return FALLBACK_RATES;
+    const rates = mergeRates(data.rates);
+    try {
+      await env.SUBSCRIPTIONS_KV.put(key, JSON.stringify({ ts: Date.now(), rates }), { expirationTtl: 86400 });
+    } catch {
+      console.warn('汇率缓存写入失败，本次仍使用在线汇率');
+    }
+    return rates;
+  } catch {
+    return FALLBACK_RATES;
+  }
+}
+
 function convertToCNY(amount, currency, rates) {
-  if (!amount || amount <= 0) return 0;
-  
-  const code = currency || 'CNY';
-  if (code === 'CNY') return amount; // 如果是基准货币，直接返回
-  const rate = rates[code];  // 获取汇率
-  if (!rate) return amount;  // 如果没有汇率，原样返回（或者你可以选择抛出错误/返回0）
-  return amount / rate;
+  const value = Number(amount);
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  const code = String(currency || 'CNY').trim().toUpperCase();
+  if (code === 'CNY') return value;
+  const rate = rates[code];
+  return Number.isFinite(rate) && rate > 0 ? value / rate : 0;
 }
 // 修改函数签名，增加 rates 参数
 function calculateMonthlyExpense(subscriptions, timezone, rates) {
